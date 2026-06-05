@@ -8,7 +8,7 @@ import {
 } from 'recharts';
 import {
   GraduationCap, Users, AlertTriangle, TrendingUp, BookOpen,
-  LogOut, Plus, BarChart2, Search, ChevronRight, Loader2
+  LogOut, Plus, BarChart2, Search, ChevronRight, Loader2, Zap
 } from 'lucide-react';
 import { supabase, Student, Prediction } from '@/lib/supabase';
 import { RiskBadge } from '@/components/RiskBadge';
@@ -24,6 +24,10 @@ export default function DashboardPage() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [search, setSearch] = useState('');
   const [userEmail, setUserEmail] = useState('');
+  // Track which students are currently being analyzed
+  const [analyzingIds, setAnalyzingIds] = useState<Set<string>>(new Set());
+  // Track per-student error messages
+  const [analyzeErrors, setAnalyzeErrors] = useState<Record<string, string>>({});
 
   const loadData = useCallback(async (uid: string) => {
     const { data: studentsData } = await supabase
@@ -34,7 +38,6 @@ export default function DashboardPage() {
 
     if (!studentsData) { setLoading(false); return; }
 
-    // Load latest prediction for each student
     const withPredictions = await Promise.all(
       studentsData.map(async (s) => {
         const { data: preds } = await supabase
@@ -53,10 +56,7 @@ export default function DashboardPage() {
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
-      if (!session) {
-        router.push('/login');
-        return;
-      }
+      if (!session) { router.push('/login'); return; }
       setUserId(session.user.id);
       setUserEmail(session.user.email ?? '');
       loadData(session.user.id);
@@ -68,6 +68,44 @@ export default function DashboardPage() {
     router.push('/login');
   }
 
+  // ── Run prediction for a single student directly from the dashboard ──
+  async function handleAnalyze(student: StudentWithPrediction) {
+    setAnalyzingIds(prev => new Set(prev).add(student.id));
+    setAnalyzeErrors(prev => { const n = { ...prev }; delete n[student.id]; return n; });
+
+    try {
+      const res = await fetch('/api/predict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(student),
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error ?? `HTTP ${res.status}`);
+      }
+
+      // Update the student row in local state with the new prediction
+      setStudents(prev =>
+        prev.map(s =>
+          s.id === student.id
+            ? { ...s, latest_prediction: data as Prediction }
+            : s
+        )
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Analysis failed';
+      setAnalyzeErrors(prev => ({ ...prev, [student.id]: msg }));
+    } finally {
+      setAnalyzingIds(prev => {
+        const n = new Set(prev);
+        n.delete(student.id);
+        return n;
+      });
+    }
+  }
+
   const filtered = students.filter(s =>
     s.name.toLowerCase().includes(search.toLowerCase()) ||
     s.course.toLowerCase().includes(search.toLowerCase()) ||
@@ -75,16 +113,16 @@ export default function DashboardPage() {
   );
 
   const highRisk = students.filter(s => s.latest_prediction?.risk_level === 'High').length;
-  const medRisk = students.filter(s => s.latest_prediction?.risk_level === 'Medium').length;
-  const avgGpa = students.length
+  const medRisk  = students.filter(s => s.latest_prediction?.risk_level === 'Medium').length;
+  const avgGpa   = students.length
     ? (students.reduce((sum, s) => sum + s.gpa, 0) / students.length).toFixed(2)
     : '—';
 
   const chartData = [
-    { name: 'High', count: highRisk, color: '#ef4444' },
-    { name: 'Medium', count: medRisk, color: '#f59e0b' },
-    { name: 'Low', count: students.filter(s => s.latest_prediction?.risk_level === 'Low').length, color: '#10b981' },
-    { name: 'No Analysis', count: students.filter(s => !s.latest_prediction).length, color: '#6b7280' },
+    { name: 'High',       count: highRisk, color: '#ef4444' },
+    { name: 'Medium',     count: medRisk,  color: '#f59e0b' },
+    { name: 'Low',        count: students.filter(s => s.latest_prediction?.risk_level === 'Low').length,   color: '#10b981' },
+    { name: 'No Analysis',count: students.filter(s => !s.latest_prediction).length, color: '#6b7280' },
   ];
 
   if (loading) {
@@ -120,7 +158,6 @@ export default function DashboardPage() {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Page title */}
         <div className="mb-8">
           <h1 className="text-2xl font-bold text-white">Dashboard</h1>
           <p className="text-slate-400 text-sm mt-1">Monitor student dropout risk across your cohort</p>
@@ -128,33 +165,13 @@ export default function DashboardPage() {
 
         {/* Stat cards */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-          <StatCard
-            icon={<Users className="w-5 h-5 text-blue-400" />}
-            label="Total Students"
-            value={students.length}
-            bg="bg-blue-500/10 border-blue-500/20"
-          />
-          <StatCard
-            icon={<AlertTriangle className="w-5 h-5 text-red-400" />}
-            label="High Risk"
-            value={highRisk}
-            bg="bg-red-500/10 border-red-500/20"
-          />
-          <StatCard
-            icon={<TrendingUp className="w-5 h-5 text-amber-400" />}
-            label="Medium Risk"
-            value={medRisk}
-            bg="bg-amber-500/10 border-amber-500/20"
-          />
-          <StatCard
-            icon={<BookOpen className="w-5 h-5 text-emerald-400" />}
-            label="Average GPA"
-            value={avgGpa}
-            bg="bg-emerald-500/10 border-emerald-500/20"
-          />
+          <StatCard icon={<Users className="w-5 h-5 text-blue-400" />}    label="Total Students" value={students.length} bg="bg-blue-500/10 border-blue-500/20" />
+          <StatCard icon={<AlertTriangle className="w-5 h-5 text-red-400" />}  label="High Risk"      value={highRisk}         bg="bg-red-500/10 border-red-500/20" />
+          <StatCard icon={<TrendingUp className="w-5 h-5 text-amber-400" />}   label="Medium Risk"    value={medRisk}          bg="bg-amber-500/10 border-amber-500/20" />
+          <StatCard icon={<BookOpen className="w-5 h-5 text-emerald-400" />}   label="Average GPA"    value={avgGpa}           bg="bg-emerald-500/10 border-emerald-500/20" />
         </div>
 
-        {/* Chart + actions row */}
+        {/* Chart + at-risk summary */}
         <div className="grid lg:grid-cols-3 gap-6 mb-8">
           <div className="lg:col-span-2 bg-slate-800/60 border border-slate-700/60 rounded-2xl p-6">
             <div className="flex items-center gap-2 mb-6">
@@ -166,28 +183,22 @@ export default function DashboardPage() {
                 <CartesianGrid strokeDasharray="3 3" stroke="#334155" />
                 <XAxis dataKey="name" tick={{ fill: '#94a3b8', fontSize: 12 }} axisLine={false} tickLine={false} />
                 <YAxis tick={{ fill: '#94a3b8', fontSize: 12 }} axisLine={false} tickLine={false} allowDecimals={false} />
-                <Tooltip
-                  contentStyle={{ backgroundColor: '#1e293b', border: '1px solid #334155', borderRadius: '12px', color: '#f1f5f9' }}
-                  cursor={{ fill: 'rgba(255,255,255,0.05)' }}
-                />
+                <Tooltip contentStyle={{ backgroundColor: '#1e293b', border: '1px solid #334155', borderRadius: '12px', color: '#f1f5f9' }} cursor={{ fill: 'rgba(255,255,255,0.05)' }} />
                 <Bar dataKey="count" radius={[6, 6, 0, 0]}>
-                  {chartData.map((entry, index) => (
-                    <Cell key={index} fill={entry.color} />
-                  ))}
+                  {chartData.map((entry, index) => <Cell key={index} fill={entry.color} />)}
                 </Bar>
               </BarChart>
             </ResponsiveContainer>
           </div>
 
-          {/* Quick stats */}
           <div className="bg-slate-800/60 border border-slate-700/60 rounded-2xl p-6">
             <h2 className="text-sm font-semibold text-slate-300 mb-4">At-Risk Summary</h2>
             <div className="space-y-3">
               {[
-                { label: 'High Risk Students', count: highRisk, color: 'text-red-400', bar: 'bg-red-500' },
-                { label: 'Medium Risk Students', count: medRisk, color: 'text-amber-400', bar: 'bg-amber-500' },
-                { label: 'Low Risk Students', count: students.filter(s => s.latest_prediction?.risk_level === 'Low').length, color: 'text-emerald-400', bar: 'bg-emerald-500' },
-                { label: 'Not Yet Analyzed', count: students.filter(s => !s.latest_prediction).length, color: 'text-slate-400', bar: 'bg-slate-500' },
+                { label: 'High Risk Students',  count: highRisk, color: 'text-red-400',     bar: 'bg-red-500' },
+                { label: 'Medium Risk Students',count: medRisk,  color: 'text-amber-400',   bar: 'bg-amber-500' },
+                { label: 'Low Risk Students',   count: students.filter(s => s.latest_prediction?.risk_level === 'Low').length,   color: 'text-emerald-400', bar: 'bg-emerald-500' },
+                { label: 'Not Yet Analyzed',    count: students.filter(s => !s.latest_prediction).length, color: 'text-slate-400',   bar: 'bg-slate-500' },
               ].map(item => (
                 <div key={item.label}>
                   <div className="flex justify-between text-sm mb-1">
@@ -195,10 +206,7 @@ export default function DashboardPage() {
                     <span className={`font-semibold ${item.color}`}>{item.count}</span>
                   </div>
                   <div className="h-1.5 bg-slate-700 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full ${item.bar} rounded-full transition-all`}
-                      style={{ width: students.length ? `${(item.count / students.length) * 100}%` : '0%' }}
-                    />
+                    <div className={`h-full ${item.bar} rounded-full transition-all`} style={{ width: students.length ? `${(item.count / students.length) * 100}%` : '0%' }} />
                   </div>
                 </div>
               ))}
@@ -245,50 +253,91 @@ export default function DashboardPage() {
                 <thead>
                   <tr className="border-b border-slate-700/60">
                     {['Name', 'Course', 'Year', 'GPA', 'Attendance', 'Risk Level', 'Actions'].map(h => (
-                      <th key={h} className="px-6 py-3.5 text-left text-xs font-semibold text-slate-400 uppercase tracking-wider whitespace-nowrap">
-                        {h}
-                      </th>
+                      <th key={h} className="px-6 py-3.5 text-left text-xs font-semibold text-slate-400 uppercase tracking-wider whitespace-nowrap">{h}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-700/40">
-                  {filtered.map(student => (
-                    <tr key={student.id} className="hover:bg-slate-700/20 transition-colors">
-                      <td className="px-6 py-4">
-                        <div>
-                          <p className="text-white font-medium text-sm">{student.name}</p>
-                          <p className="text-slate-500 text-xs">{student.student_id}</p>
-                        </div>
-                      </td>
-                      <td className="px-6 py-4 text-slate-300 text-sm">{student.course}</td>
-                      <td className="px-6 py-4 text-slate-300 text-sm">Year {student.year_of_study}</td>
-                      <td className="px-6 py-4">
-                        <span className={`text-sm font-semibold ${student.gpa >= 3.0 ? 'text-emerald-400' : student.gpa >= 2.0 ? 'text-amber-400' : 'text-red-400'}`}>
-                          {student.gpa.toFixed(2)}
-                        </span>
-                      </td>
-                      <td className="px-6 py-4">
-                        <span className={`text-sm font-medium ${student.attendance_percent >= 80 ? 'text-emerald-400' : student.attendance_percent >= 60 ? 'text-amber-400' : 'text-red-400'}`}>
-                          {student.attendance_percent.toFixed(0)}%
-                        </span>
-                      </td>
-                      <td className="px-6 py-4">
-                        {student.latest_prediction ? (
-                          <RiskBadge level={student.latest_prediction.risk_level as 'High' | 'Medium' | 'Low'} />
-                        ) : (
-                          <span className="text-slate-500 text-xs">Not analyzed</span>
-                        )}
-                      </td>
-                      <td className="px-6 py-4">
-                        <Link
-                          href={`/students/${student.id}`}
-                          className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 text-sm font-medium transition-colors"
-                        >
-                          View <ChevronRight className="w-3.5 h-3.5" />
-                        </Link>
-                      </td>
-                    </tr>
-                  ))}
+                  {filtered.map(student => {
+                    const isAnalyzing = analyzingIds.has(student.id);
+                    const analyzeError = analyzeErrors[student.id];
+
+                    return (
+                      <tr key={student.id} className="hover:bg-slate-700/20 transition-colors">
+                        <td className="px-6 py-4">
+                          <div>
+                            <p className="text-white font-medium text-sm">{student.name}</p>
+                            <p className="text-slate-500 text-xs">{student.student_id}</p>
+                          </div>
+                        </td>
+                        <td className="px-6 py-4 text-slate-300 text-sm">{student.course}</td>
+                        <td className="px-6 py-4 text-slate-300 text-sm">Year {student.year_of_study}</td>
+                        <td className="px-6 py-4">
+                          <span className={`text-sm font-semibold ${student.gpa >= 3.0 ? 'text-emerald-400' : student.gpa >= 2.0 ? 'text-amber-400' : 'text-red-400'}`}>
+                            {student.gpa.toFixed(2)}
+                          </span>
+                        </td>
+                        <td className="px-6 py-4">
+                          <span className={`text-sm font-medium ${student.attendance_percent >= 80 ? 'text-emerald-400' : student.attendance_percent >= 60 ? 'text-amber-400' : 'text-red-400'}`}>
+                            {student.attendance_percent.toFixed(0)}%
+                          </span>
+                        </td>
+                        <td className="px-6 py-4">
+                          {student.latest_prediction ? (
+                            <RiskBadge level={student.latest_prediction.risk_level as 'High' | 'Medium' | 'Low'} />
+                          ) : (
+                            <span className="text-slate-500 text-xs italic">Not analyzed</span>
+                          )}
+                        </td>
+                        <td className="px-6 py-4">
+                          <div className="flex items-center gap-3">
+                            {/* ── Analyze button ── */}
+                            <button
+                              onClick={() => handleAnalyze(student)}
+                              disabled={isAnalyzing}
+                              title={analyzeError ? `Error: ${analyzeError}` : student.latest_prediction ? 'Re-analyze' : 'Analyze risk'}
+                              className={`
+                                inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all
+                                ${isAnalyzing
+                                  ? 'bg-slate-700 text-slate-400 cursor-not-allowed'
+                                  : analyzeError
+                                    ? 'bg-red-500/20 text-red-400 border border-red-500/30 hover:bg-red-500/30'
+                                    : student.latest_prediction
+                                      ? 'bg-slate-700/80 text-slate-300 hover:bg-slate-600/80 border border-slate-600/60'
+                                      : 'bg-blue-600/20 text-blue-400 border border-blue-500/30 hover:bg-blue-600/30'
+                                }
+                              `}
+                            >
+                              {isAnalyzing ? (
+                                <><Loader2 className="w-3 h-3 animate-spin" /> Analyzing…</>
+                              ) : analyzeError ? (
+                                <><Zap className="w-3 h-3" /> Failed</>
+                              ) : student.latest_prediction ? (
+                                <><Zap className="w-3 h-3" /> Re-analyze</>
+                              ) : (
+                                <><Zap className="w-3 h-3" /> Analyze</>
+                              )}
+                            </button>
+
+                            {/* ── View link ── */}
+                            <Link
+                              href={`/students/${student.id}`}
+                              className="inline-flex items-center gap-1 text-blue-400 hover:text-blue-300 text-sm font-medium transition-colors"
+                            >
+                              View <ChevronRight className="w-3.5 h-3.5" />
+                            </Link>
+                          </div>
+
+                          {/* Inline error message */}
+                          {analyzeError && (
+                            <p className="text-red-400 text-xs mt-1 max-w-[200px] leading-tight" title={analyzeError}>
+                              {analyzeError.length > 60 ? analyzeError.slice(0, 60) + '…' : analyzeError}
+                            </p>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
